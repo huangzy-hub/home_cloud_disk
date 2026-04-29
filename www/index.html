@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>家庭云盘</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+        }
+
+        #app {
+            max-width: 1000px;
+            margin: 0 auto;
+            padding: 20px;
+        }
+
+        header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            color: white;
+            margin-bottom: 20px;
+        }
+
+        .panel {
+            background: white;
+            border-radius: 12px;
+            padding: 24px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+        }
+
+        #auth {
+            max-width: 400px;
+            margin: 100px auto;
+            text-align: center;
+        }
+
+        #auth h2 { margin-bottom: 20px; color: #333; }
+        #auth input {
+            width: 100%;
+            padding: 12px;
+            margin: 10px 0;
+            border: 2px solid #eee;
+            border-radius: 8px;
+            font-size: 16px;
+        }
+        #auth input:focus { outline: none; border-color: #667eea; }
+        #auth button {
+            width: 100%;
+            padding: 12px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-size: 16px;
+            cursor: pointer;
+        }
+        #auth p { margin-top: 15px; color: #666; }
+        #auth a { color: #667eea; text-decoration: none; }
+
+        #toolbar {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            padding-bottom: 15px;
+            border-bottom: 2px solid #eee;
+            margin-bottom: 15px;
+            align-items: center;
+        }
+        #toolbar button {
+            padding: 10px 15px;
+            background: #f0f0f0;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 14px;
+        }
+        #toolbar button:hover { background: #e0e0e0; }
+        #current-path {
+            margin-left: auto;
+            font-weight: bold;
+            color: #666;
+        }
+
+        .file-item {
+            display: flex;
+            align-items: center;
+            padding: 12px;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        .file-item:hover { background: #f5f5f5; }
+        .file-icon { font-size: 24px; margin-right: 12px; }
+        .file-name { flex: 1; font-weight: 500; }
+        .file-size { color: #999; margin-right: 15px; }
+        .file-actions { display: flex; gap: 8px; opacity: 0; transition: opacity 0.2s; }
+        .file-item:hover .file-actions { opacity: 1; }
+        .file-actions button {
+            padding: 6px 10px;
+            font-size: 12px;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        .file-actions button.danger { background: #e74c3c; }
+
+        .modal {
+            position: fixed;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.5);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 1000;
+        }
+        .modal-content {
+            background: white;
+            padding: 24px;
+            border-radius: 12px;
+            min-width: 400px;
+            max-width: 80%;
+            position: relative;
+        }
+        .close {
+            position: absolute;
+            top: 10px; right: 15px;
+            font-size: 28px;
+            cursor: pointer;
+            color: #999;
+        }
+        .modal-content h3 { margin-bottom: 15px; }
+        .modal-content input {
+            width: 100%;
+            padding: 10px;
+            margin: 10px 0;
+            border: 2px solid #eee;
+            border-radius: 8px;
+        }
+        .modal-content button {
+            padding: 10px 20px;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+        }
+
+        #toast {
+            position: fixed;
+            bottom: 30px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: #333;
+            color: white;
+            padding: 12px 24px;
+            border-radius: 8px;
+            opacity: 0;
+            transition: opacity 0.3s;
+        }
+        #toast.show { opacity: 1; }
+
+        #view-content {
+            background: #f8f8f8;
+            padding: 15px;
+            border-radius: 8px;
+            font-family: monospace;
+            white-space: pre-wrap;
+            max-height: 400px;
+            overflow: auto;
+        }
+
+        #user-info {
+            display: flex;
+            gap: 15px;
+            align-items: center;
+        }
+        #user-info button {
+            padding: 8px 16px;
+            background: rgba(255,255,255,0.2);
+            color: white;
+            border: 1px solid rgba(255,255,255,0.3);
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        #progress {
+            margin-top: 15px;
+            padding: 15px;
+            background: #f0f0f0;
+            border-radius: 8px;
+        }
+        #progress-bar {
+            height: 10px;
+            background: #ddd;
+            border-radius: 5px;
+            overflow: hidden;
+            margin-bottom: 8px;
+        }
+        #progress-bar > div {
+            height: 100%;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            width: 0%;
+            transition: width 0.3s;
+        }
+    </style>
+</head>
+<body>
+    <div id="app">
+        <header>
+            <h1>📁 家庭云盘</h1>
+            <div id="user-info"></div>
+        </header>
+
+        <div id="auth" class="panel">
+            <div id="login-form">
+                <h2>登录</h2>
+                <input type="text" id="login-user" placeholder="用户名">
+                <input type="password" id="login-pass" placeholder="密码">
+                <button onclick="login()">登录</button>
+                <p>没有账号？<a href="#" onclick="showRegister()">注册</a></p>
+            </div>
+            <div id="register-form" style="display:none">
+                <h2>注册</h2>
+                <input type="text" id="reg-user" placeholder="用户名（字母数字下划线）">
+                <input type="password" id="reg-pass" placeholder="密码">
+                <button onclick="register()">注册</button>
+                <p>已有账号？<a href="#" onclick="showLogin()">登录</a></p>
+            </div>
+        </div>
+
+        <div id="file-manager" class="panel" style="display:none">
+            <div id="toolbar">
+                <button onclick="goBack()">⬆️ 上级</button>
+                <button onclick="showNewFolder()">📁 新建文件夹</button>
+                <button onclick="showUpload()">📤 上传文件</button>
+                <button onclick="showWget()">🌐 网络下载</button>
+                <span id="current-path"></span>
+            </div>
+
+            <div id="file-list"></div>
+
+            <div id="progress" style="display:none">
+                <div id="progress-bar"><div></div></div>
+                <span id="progress-text"></span>
+                <button onclick="cancelTransfer()">取消</button>
+            </div>
+        </div>
+
+        <div id="modal" class="modal" style="display:none">
+            <div class="modal-content">
+                <span class="close" onclick="closeModal()">&times;</span>
+                <div id="modal-body"></div>
+            </div>
+        </div>
+
+        <div id="toast"></div>
+    </div>
+
+    <script>
+        let currentPath = '/';
+        let files = [];
+
+        function showToast(msg) {
+            const t = document.getElementById('toast');
+            t.textContent = msg;
+            t.classList.add('show');
+            setTimeout(() => t.classList.remove('show'), 2500);
+        }
+
+        function showModal(content) {
+            document.getElementById('modal-body').innerHTML = content;
+            document.getElementById('modal').style.display = 'flex';
+        }
+        function closeModal() { document.getElementById('modal').style.display = 'none'; }
+
+        async function api(endpoint, data) {
+            const params = new URLSearchParams();
+            for (const k in data) params.append(k, data[k]);
+
+            const r = await fetch(endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: params
+            });
+            return r.json();
+        }
+
+        function showLogin() {
+            document.getElementById('login-form').style.display = 'block';
+            document.getElementById('register-form').style.display = 'none';
+        }
+        function showRegister() {
+            document.getElementById('login-form').style.display = 'none';
+            document.getElementById('register-form').style.display = 'block';
+        }
+
+        async function login() {
+            const user = document.getElementById('login-user').value;
+            const pass = document.getElementById('login-pass').value;
+            const r = await api('/api/login', { username: user, password: pass });
+            if (r.success) {
+                showToast('登录成功');
+                document.getElementById('auth').style.display = 'none';
+                document.getElementById('file-manager').style.display = 'block';
+                document.getElementById('user-info').innerHTML =
+                    `<span>👤 ${user}</span><button onclick="logout()">退出</button>`;
+                listFiles('/');
+            } else {
+                showToast(r.message);
+            }
+        }
+
+        async function register() {
+            const user = document.getElementById('reg-user').value;
+            const pass = document.getElementById('reg-pass').value;
+            const r = await api('/api/register', { username: user, password: pass });
+            showToast(r.message);
+            if (r.success) showLogin();
+        }
+
+        function logout() {
+            document.cookie = 'session=; Path=/; Max-Age=0';
+            document.getElementById('auth').style.display = 'block';
+            document.getElementById('file-manager').style.display = 'none';
+            document.getElementById('user-info').innerHTML = '';
+            showLogin();
+        }
+
+        async function listFiles(path) {
+            currentPath = path;
+            document.getElementById('current-path').textContent = path;
+            const r = await api('/api/list', { path: path });
+            if (r.success) {
+                files = r.files;
+                renderFiles();
+            }
+        }
+
+        function renderFiles() {
+            const c = document.getElementById('file-list');
+            c.innerHTML = files.map(f => `
+                <div class="file-item" ondblclick="openItem('${escapeHtml(f.name)}', '${f.type}')">
+                    <span class="file-icon">${f.type === 'dir' ? '📁' : '📄'}</span>
+                    <span class="file-name">${escapeHtml(f.name)}</span>
+                    <span class="file-size">${f.type === 'dir' ? '' : formatSize(f.size)}</span>
+                    <div class="file-actions">
+                        ${f.type !== 'dir' ? `<button onclick="downloadFile('${escapeHtml(f.name)}')">下载</button>` : ''}
+                        ${f.type !== 'dir' ? `<button onclick="viewFile('${escapeHtml(f.name)}')">查看</button>` : ''}
+                        <button onclick="showMove('${escapeHtml(f.name)}')">移动</button>
+                        <button class="danger" onclick="deleteItem('${escapeHtml(f.name)}')">删除</button>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function openItem(name, type) {
+            if (type === 'dir') {
+                const p = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
+                listFiles(p);
+            }
+        }
+
+        function goBack() {
+            if (currentPath === '/') return;
+            const p = currentPath.split('/').slice(0, -1).join('/') || '/';
+            listFiles(p);
+        }
+
+        function showNewFolder() {
+            showModal(`
+                <h3>新建文件夹</h3>
+                <input type="text" id="new-folder-name" placeholder="文件夹名称">
+                <button onclick="createFolder()">创建</button>
+            `);
+        }
+
+        async function createFolder() {
+            const name = document.getElementById('new-folder-name').value;
+            const path = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
+            const r = await api('/api/mkdir', { path: path });
+            showToast(r.message);
+            closeModal();
+            if (r.success) listFiles(currentPath);
+        }
+
+        function showUpload() {
+            showModal(`
+                <h3>上传文件</h3>
+                <input type="file" id="upload-file">
+                <button onclick="uploadFile()">上传</button>
+            `);
+        }
+
+        async function uploadFile() {
+            const file = document.getElementById('upload-file').files[0];
+            if (!file) return;
+
+            const form = new FormData();
+            form.append('file', file);
+            form.append('path', currentPath);
+
+            closeModal();
+            showProgress();
+
+            try {
+                const r = await fetch('/api/upload?path=' + encodeURIComponent(currentPath), { method: 'POST', body: form });
+                const j = await r.json();
+                showToast(j.message);
+                if (j.success) listFiles(currentPath);
+            } catch (e) {
+                showToast('上传失败');
+            }
+            hideProgress();
+        }
+
+        function showWget() {
+            showModal(`
+                <h3>从网络下载 (wget)</h3>
+                <input type="text" id="wget-url" placeholder="输入URL" style="width:100%">
+                <input type="text" id="wget-name" placeholder="保存文件名（可选）">
+                <button onclick="wget()">下载</button>
+            `);
+        }
+
+        async function wget() {
+            const url = document.getElementById('wget-url').value;
+            let name = document.getElementById('wget-name').value;
+            if (!name) name = url.split('/').pop() || 'download';
+            const path = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
+
+            closeModal();
+            showToast('开始下载...');
+
+            const r = await api('/api/wget', { url: url, path: path });
+            showToast(r.message);
+            if (r.success) listFiles(currentPath);
+        }
+
+        function showMove(name) {
+            showModal(`
+                <h3>移动 "${escapeHtml(name)}"</h3>
+                <input type="text" id="move-dest" placeholder="目标路径，如：/folder/file.txt" value="${escapeHtmlAttr(currentPath === '/' ? `/${name}` : `${currentPath}/${name}`)}" style="width:100%">
+                <button onclick="doMove('${escapeHtmlAttr(name)}')">移动</button>
+            `);
+        }
+
+        async function doMove(name) {
+            const src = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
+            const dst = document.getElementById('move-dest').value;
+            const r = await api('/api/move', { src: src, dst: dst });
+            showToast(r.message);
+            closeModal();
+            if (r.success) listFiles(currentPath);
+        }
+
+        async function deleteItem(name) {
+            if (!confirm(`确定删除 "${name}"？`)) return;
+            const path = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
+            const r = await api('/api/delete', { path: path });
+            showToast(r.message);
+            if (r.success) listFiles(currentPath);
+        }
+
+        function downloadFile(name) {
+            const path = encodeURIComponent(currentPath === '/' ? `/${name}` : `${currentPath}/${name}`);
+            window.location.href = `/api/download?path=${path}`;
+        }
+
+        async function viewFile(name) {
+            const path = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
+            const r = await api('/api/view', { path: path });
+            if (r.success) {
+                showModal(`
+                    <h3>${escapeHtml(name)}</h3>
+                    <div id="view-content">${escapeHtml(r.content)}</div>
+                `);
+            } else {
+                showToast(r.message);
+            }
+        }
+
+        function showProgress() {
+            document.getElementById('progress').style.display = 'block';
+        }
+        function hideProgress() {
+            document.getElementById('progress').style.display = 'none';
+        }
+
+        function formatSize(bytes) {
+            if (bytes < 1024) return bytes + ' B';
+            if (bytes < 1024*1024) return (bytes/1024).toFixed(1) + ' KB';
+            if (bytes < 1024*1024*1024) return (bytes/1024/1024).toFixed(1) + ' MB';
+            return (bytes/1024/1024/1024).toFixed(1) + ' GB';
+        }
+
+        function escapeHtml(s) {
+            return s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[c]));
+        }
+        function escapeHtmlAttr(s) {
+            return s.replace(/"/g, '&quot;');
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            showLogin();
+        });
+    </script>
+</body>
+</html>
