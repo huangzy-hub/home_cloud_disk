@@ -143,135 +143,6 @@ static void cleanup_client(Client *client) {
     client->fd = -1;
 }
 
-/* 确保发送所有数据 */
-static ssize_t send_all(int fd, const void *buf, size_t len) {
-    const char *p = buf;
-    size_t remaining = len;
-    while (remaining > 0) {
-        ssize_t n = send(fd, p, remaining, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        } else if (n == 0) {
-            return -1;
-        }
-        p += n;
-        remaining -= n;
-    }
-    return len;
-}
-
-/* 从POST数据中获取参数的辅助函数 */
-static void get_post_param_simple(const char *body, const char *key, char *value, size_t value_size) {
-    value[0] = '\0';
-    if (!body) return;
-
-    log_msg("INFO", "[DEBUG] get_post_param_simple body=%s, key=%s", body, key);
-
-    size_t key_len = strlen(key);
-    const char *p = body;
-
-    while (1) {
-        const char *found = strstr(p, key);
-        if (!found) return;
-
-        int valid_start = (found == body) || (*(found - 1) == '&');
-        int valid_end = (found[key_len] == '=');
-
-        if (valid_start && valid_end) {
-            found += key_len + 1;
-            const char *end = strchr(found, '&');
-            if (!end) end = found + strlen(found);
-
-            size_t len = end - found;
-            if (len >= value_size) len = value_size - 1;
-
-            /* 简单URL解码 */
-            char *out = value;
-            const char *s = found;
-            while (s < end && (size_t)(out - value) < value_size - 1) {
-                if (*s == '%' && s + 2 < end && isxdigit(s[1]) && isxdigit(s[2])) {
-                    char hex[3] = {s[1], s[2], '\0'};
-                    *out++ = (char)strtol(hex, NULL, 16);
-                    s += 3;
-                } else if (*s == '+') {
-                    *out++ = ' ';
-                    s++;
-                } else {
-                    *out++ = *s++;
-                }
-            }
-            *out = '\0';
-            log_msg("INFO", "[DEBUG] get_post_param_simple found value=%s", value);
-            return;
-        }
-
-        p = found + 1;
-    }
-}
-
-/* URL解码简单版本 */
-static char* url_decode_simple(const char *str) {
-    char *decoded = malloc(strlen(str) + 1);
-    char *p = decoded;
-    while (*str) {
-        if (*str == '%' && isxdigit(str[1]) && isxdigit(str[2])) {
-            char hex[3] = {str[1], str[2], '\0'};
-            *p++ = (char)strtol(hex, NULL, 16);
-            str += 3;
-        } else if (*str == '+') {
-            *p++ = ' ';
-            str++;
-        } else {
-            *p++ = *str++;
-        }
-    }
-    *p = '\0';
-    return decoded;
-}
-
-/* 发送下载文件 */
-static void send_download_file(int fd, const char *username, const char *filepath) {
-    char full_path[MAX_PATH];
-    if (validate_path(username, filepath, full_path, sizeof(full_path)) != 0) {
-        send_json_response(fd, 0, "路径无效", NULL);
-        return;
-    }
-
-    int file_fd = open(full_path, O_RDONLY);
-    if (file_fd < 0) {
-        send_json_response(fd, 0, "文件不存在", NULL);
-        return;
-    }
-
-    struct stat st;
-    fstat(file_fd, &st);
-
-    /* 构造HTTP响应头 */
-    char headers[512];
-    const char *filename = strrchr(filepath, '/');
-    if (filename) filename++;
-    else filename = filepath;
-
-    snprintf(headers, sizeof(headers),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/octet-stream\r\n"
-        "Content-Disposition: attachment; filename=\"%s\"\r\n"
-        "Content-Length: %lld\r\n"
-        "\r\n",
-        filename, (long long)st.st_size);
-
-    send(fd, headers, strlen(headers), 0);
-
-    /* 零拷贝发送文件 */
-    off_t offset = 0;
-    while (offset < st.st_size) {
-        ssize_t n = sendfile(fd, file_fd, &offset, st.st_size - offset);
-        if (n <= 0) break;
-    }
-
-    close(file_fd);
-}
 
 /**
  * 主函数
@@ -466,6 +337,12 @@ int main(int argc, char *argv[]) {
                  * ==========================================
                  */
                 if (events[i].events & EPOLLIN) {
+                    /* 如果已经有 pending_task，就不处理新请求了 */
+                    if (client->pending_task) {
+                        log_msg("INFO", "[DEBUG] 已有 pending_task，跳过本次读事件");
+                        continue;
+                    }
+
                     /* recv() - 从socket读取数据到客户端buffer */
                     ssize_t n = recv(fd, client->buffer + client->buffer_len,
                                      BUFFER_SIZE - client->buffer_len - 1, 0);
@@ -485,8 +362,31 @@ int main(int argc, char *argv[]) {
                     client->buffer_len += n;
                     client->buffer[client->buffer_len] = '\0';
 
-                    /* 检查是否收到完整HTTP请求（以\r\n\r\n结尾或buffer满） */
-                    if (strstr(client->buffer, "\r\n\r\n") != NULL || client->buffer_len >= BUFFER_SIZE - 1) {
+                    log_msg("INFO", "[DEBUG] 收到 %zd bytes, buffer_len=%zu", n, client->buffer_len);
+                    log_msg("INFO", "[DEBUG] 当前 buffer 内容:\n%.*s", (int)client->buffer_len, client->buffer);
+
+                    /* 检查是否收到完整HTTP请求头（以\r\n\r\n结尾） */
+                    const char *header_end = strstr(client->buffer, "\r\n\r\n");
+                    if (header_end != NULL) {
+                        /* 先尝试解析请求，看是否有 Content-Length */
+                        HttpRequest req_temp;
+                        if (parse_http_request(client->buffer, client->buffer_len, &req_temp) == 0) {
+                            size_t header_size = header_end + 4 - client->buffer;
+                            size_t total_required = header_size + req_temp.content_length;
+
+                            log_msg("INFO", "[DEBUG] Content-Length: %zu, 当前已收到 body: %zu",
+                                req_temp.content_length, client->buffer_len - header_size);
+
+                            /* 如果有 Content-Length 并且还没收完，继续等 */
+                            if (req_temp.content_length > 0 && client->buffer_len < total_required) {
+                                log_msg("INFO", "[DEBUG] 等待更多数据... (需要 %zu 字节)", total_required);
+                                continue;
+                            }
+                        }
+                    }
+
+                    /* 检查是否收到完整请求或 buffer 满 */
+                    if (header_end != NULL || client->buffer_len >= BUFFER_SIZE - 1) {
                         /* ==========================================
                          * HTTP请求解析完成，开始分发处理
                          * ==========================================
@@ -495,14 +395,30 @@ int main(int argc, char *argv[]) {
                         if (parse_http_request(client->buffer, client->buffer_len, &req) == 0) {
                             log_msg("INFO", "主线程处理请求: %s %s", req.method, req.path);
 
+                            /* 从原始请求中提取完整路径（包含query string） */
+                            char full_req_path[256] = {0};
+                            const char* path_start = strstr(client->buffer, " ");
+                            if (path_start) {
+                                path_start++;
+                                const char* path_end = strstr(path_start, " ");
+                                if (path_end && (path_end - path_start) < 255) {
+                                    strncpy(full_req_path, path_start, path_end - path_start);
+                                    full_req_path[path_end - path_start] = '\0';
+                                }
+                            }
+                            log_msg("INFO", "[DEBUG] Full request path: %s", full_req_path);
+
                             /* 根据请求类型分发：
                                - 登录/注册：直接在主线程处理（只有简单数据库操作）
                                - API请求（需要磁盘IO）：丢给线程池
                                - 静态文件：直接在主线程处理（读小文件）
                              */
+                            int request_handled = 0;
+
                             /* 登录/注册直接在主线程处理：简单的文件数据库操作 */
                             if (strcmp(req.path, "/api/login") == 0 || strcmp(req.path, "/api/register") == 0) {
                                 handle_http_request(&client->ctx, client->buffer, client->buffer_len);
+                                request_handled = 1;
                             } else if (strncmp(req.path, "/api/", 5) == 0) {
                                 /* ==========================================
                                  * API请求（需要磁盘IO）：丢给线程池！
@@ -513,6 +429,7 @@ int main(int argc, char *argv[]) {
 
                                 if (!authorized) {
                                     send_json_response(client->fd, 0, "未登录", NULL);
+                                    request_handled = 1;
                                 } else {
                                     strncpy(client->ctx.username, username, MAX_USERNAME - 1);
 
@@ -529,36 +446,37 @@ int main(int argc, char *argv[]) {
                                     if (strcmp(req.path, "/api/list") == 0) {
                                         task.type = TASK_LIST_FILES;
                                         char path[MAX_PATH];
-                                        get_post_param_simple(req.body, "path", path, sizeof(path));
+                                        get_post_param(req.body, "path", path, sizeof(path));
                                         if (path[0] == '\0') strcpy(path, "/");
                                         log_msg("INFO", "[DEBUG] /api/list got path=%s", path);
                                         snprintf(task.data, sizeof(task.data), "%s %s", username, path);
                                     } else if (strcmp(req.path, "/api/delete") == 0) {
                                         task.type = TASK_DELETE_FILE;
                                         char path[MAX_PATH];
-                                        get_post_param_simple(req.body, "path", path, sizeof(path));
+                                        get_post_param(req.body, "path", path, sizeof(path));
                                         snprintf(task.data, sizeof(task.data), "%s %s", username, path);
                                     } else if (strcmp(req.path, "/api/move") == 0) {
                                         task.type = TASK_MOVE_FILE;
                                         char src[MAX_PATH], dst[MAX_PATH];
-                                        get_post_param_simple(req.body, "src", src, sizeof(src));
-                                        get_post_param_simple(req.body, "dst", dst, sizeof(dst));
+                                        get_post_param(req.body, "src", src, sizeof(src));
+                                        get_post_param(req.body, "dst", dst, sizeof(dst));
                                         snprintf(task.data, sizeof(task.data), "%s %s %s", username, src, dst);
                                     } else if (strcmp(req.path, "/api/mkdir") == 0) {
                                         task.type = TASK_MKDIR;
                                         char path[MAX_PATH];
-                                        get_post_param_simple(req.body, "path", path, sizeof(path));
+                                        get_post_param(req.body, "path", path, sizeof(path));
                                         log_msg("INFO", "[DEBUG] /api/mkdir got path=%s", path);
                                         snprintf(task.data, sizeof(task.data), "%s %s", username, path);
                                     } else if (strcmp(req.path, "/api/view") == 0) {
                                         task.type = TASK_VIEW_FILE;
                                         char path[MAX_PATH];
-                                        get_post_param_simple(req.body, "path", path, sizeof(path));
+                                        get_post_param(req.body, "path", path, sizeof(path));
                                         snprintf(task.data, sizeof(task.data), "%s %s", username, path);
-                                    } else if (strncmp(req.path, "/api/upload?", 12) == 0 && req.body) {
+                                    } else if (strcmp(req.path, "/api/upload") == 0 && req.body) {
                                         task.type = TASK_UPLOAD_FILE;
                                         /* 从multipart请求中提取文件名 */
                                         char filename[MAX_PATH] = {0};
+                                        log_msg("INFO", "[DEBUG] req.body 前200字节: %.*s", (int)(req.body_len > 200 ? 200 : req.body_len), req.body);
                                         char *cd = strstr(req.body, "filename=\"");
                                         if (cd) {
                                             cd += 10;
@@ -570,18 +488,34 @@ int main(int argc, char *argv[]) {
                                                 filename[len] = '\0';
                                             }
                                         }
-                                        /* 从 URL query 参数中读取 path */
-                                        char filepath[MAX_PATH];
-                                        char *path_enc = strstr(req.path, "path=");
-                                        if (path_enc) {
-                                            path_enc += 5;
-                                            char *decoded = url_decode_simple(path_enc);
-                                            strncpy(filepath, decoded, sizeof(filepath) - 1);
-                                            filepath[sizeof(filepath) - 1] = '\0';
-                                            free(decoded);
-                                        } else {
-                                            filepath[0] = '\0';
+                                        log_msg("INFO", "[DEBUG] 提取到的 filename=%s", filename);
+                                        /* 从 form data 中读取 path 字段 */
+                                        log_msg("INFO", "[DEBUG] 上传 full_req_path=%s", full_req_path);
+                                        char filepath[MAX_PATH] = {0};
+
+                                        /* 在 req.body 中查找 "name=\"path\"" */
+                                        const char* path_part = strstr(req.body, "name=\"path\"");
+                                        if (path_part) {
+                                            /* 找后面的空行 */
+                                            const char* data_start = strstr(path_part, "\r\n\r\n");
+                                            if (data_start) {
+                                                data_start += 4;
+                                                /* 找后面的 boundary */
+                                                const char* data_end = strstr(data_start, req.boundary);
+                                                if (data_end && data_end > data_start) {
+                                                    /* 去掉结尾的 \r\n */
+                                                    size_t len = data_end - data_start;
+                                                    if (len >= 2 && data_start[len - 2] == '\r' && data_start[len - 1] == '\n') {
+                                                        len -= 2;
+                                                    }
+                                                    if (len < sizeof(filepath)) {
+                                                        strncpy(filepath, data_start, len);
+                                                        filepath[len] = '\0';
+                                                    }
+                                                }
+                                            }
                                         }
+                                        log_msg("INFO", "[DEBUG] 上传 filename=%s, filepath=%s", filename, filepath);
                                         /* 确定文件保存路径 */
                                         if (filepath[0] == '\0') {
                                             snprintf(filepath, sizeof(filepath), "/%s", filename);
@@ -593,6 +527,7 @@ int main(int argc, char *argv[]) {
                                                 snprintf(filepath + len, sizeof(filepath) - len, "/%s", filename);
                                             }
                                         }
+                                        log_msg("INFO", "[DEBUG] 上传最终 filepath=%s", filepath);
                                         snprintf(task.data, sizeof(task.data), "%s %s", username, filepath);
                                         /* 保存整个HTTP body和boundary，线程池需要用它们解析multipart */
                                         if (req.body_len < sizeof(task.http_body)) {
@@ -600,22 +535,23 @@ int main(int argc, char *argv[]) {
                                             task.http_body_len = req.body_len;
                                         }
                                         strncpy(task.http_boundary, req.boundary, sizeof(task.http_boundary) - 1);
-                                    } else if (strncmp(req.path, "/api/download?path=", 19) == 0) {
+                                    } else if (strncmp(full_req_path, "/api/download?path=", 19) == 0) {
                                         task.type = TASK_DOWNLOAD_FILE;
-                                        char *path_enc = req.path + 19;
-                                        char *path = url_decode_simple(path_enc);
+                                        char *path_enc = full_req_path + 19;
+                                        char *path = url_decode(path_enc);
                                         snprintf(task.data, sizeof(task.data), "%s %s", username, path);
                                         free(path);
                                     } else if (strcmp(req.path, "/api/wget") == 0) {
                                         task.type = TASK_WGET;
                                         char url[1024], save_path[MAX_PATH];
-                                        get_post_param_simple(req.body, "url", url, sizeof(url));
-                                        get_post_param_simple(req.body, "path", save_path, sizeof(save_path));
+                                        get_post_param(req.body, "url", url, sizeof(url));
+                                        get_post_param(req.body, "path", save_path, sizeof(save_path));
                                         snprintf(task.data, sizeof(task.data), "%s %s %s", username, save_path, url);
                                     } else {
                                         /* 其他未识别的API，直接处理 */
                                         task_valid = 0;
                                         handle_http_request(&client->ctx, client->buffer, client->buffer_len);
+                                        request_handled = 1;
                                     }
 
                                     if (task_valid) {
@@ -627,16 +563,27 @@ int main(int argc, char *argv[]) {
                                         /* 加入线程池任务队列，唤醒工作线程 */
                                         threadpool_add_task(g_threadpool, client->pending_task);
                                         log_msg("INFO", "[DEBUG] 已加入线程池");
+                                        request_handled = 1;
                                     }
                                 }
                             } else {
                                 /* 静态文件（HTML/CSS/JS）直接在主线程处理 */
                                 handle_http_request(&client->ctx, client->buffer, client->buffer_len);
+                                request_handled = 1;
                             }
-                        }
 
-                        /* 处理完请求，清空buffer */
-                        client->buffer_len = 0;
+                            /* 只有请求真正被处理了，才清空 buffer */
+                            if (request_handled) {
+                                log_msg("INFO", "[DEBUG] 请求已处理，清空 buffer");
+                                memset(client->buffer, 0, sizeof(client->buffer));
+                                client->buffer_len = 0;
+                            }
+                        } else {
+                            /* 解析失败，清空 buffer */
+                            log_msg("ERROR", "解析 HTTP 请求失败，清空 buffer");
+                            memset(client->buffer, 0, sizeof(client->buffer));
+                            client->buffer_len = 0;
+                        }
                     }
                 }
 
